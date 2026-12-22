@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Codex (GPT-6.3 Astra) Human-Mode Kit Installer (macOS / Linux)
+# Codex (GPT-6.3 Astra) Human-Mode Installer (macOS / Linux)
 # Non-destructive block injection & precision uninstall:
 #   - Preserves your existing AGENTS.md rules on install, upgrade, AND uninstall
 #   - Preserves subsequent config.toml edits on uninstall by only reverting top-level model_verbosity
@@ -12,7 +12,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
-BACKUP_ROOT="$CODEX_HOME_DIR/backups/human-mode-kit"
+BACKUP_ROOT="$CODEX_HOME_DIR/backups/codex-human-mode"
 AGENTS_SRC="$SCRIPT_DIR/AGENTS.md"
 AGENTS_DST="$CODEX_HOME_DIR/AGENTS.md"
 CONFIG_DST="$CODEX_HOME_DIR/config.toml"
@@ -202,12 +202,13 @@ update_top_level_verbosity() {
 
   local tmp_file
   tmp_file="$(mktemp)"
+  local prev_blank=0
   awk -v target="$target_line" '
-    BEGIN { in_top = 1; handled = 0 }
+    BEGIN { in_top = 1; handled = 0; prev = "" }
     /^[[:space:]]*\[/ {
       if (in_top && !handled && target != "") {
         print target
-        print ""
+        if (prev !~ /^[[:space:]]*$/) print ""
         handled = 1
       }
       in_top = 0
@@ -215,11 +216,12 @@ update_top_level_verbosity() {
     in_top && /^[[:space:]]*model_verbosity[[:space:]]*=/ {
       if (!handled && target != "") {
         print target
+        prev = target
       }
       handled = 1
       next
     }
-    { print }
+    { print; prev = $0 }
     END {
       if (in_top && !handled && target != "") {
         print target
