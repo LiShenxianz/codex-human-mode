@@ -1,293 +1,385 @@
-﻿<#
-.SYNOPSIS
-  Codex (GPT-6.3 Astra) Human-Mode Installer for Windows (PowerShell)
-  无损块级注入与精准卸载：安装、升级和卸载均保留你原有及后续新增的 AGENTS.md 与 config.toml 配置
-.EXAMPLE
-  .\install.ps1              # 无损安装并保留首次原始快照
-  .\install.ps1 -Uninstall   # 精准卸载注入块并还原顶层 model_verbosity
-  .\install.ps1 -Check       # 仅执行本地离线自检
-#>
+﻿# Windows PowerShell 5.1 / PowerShell 7+. Save this script as UTF-8 with BOM.
+[CmdletBinding()]
 param(
   [switch]$Uninstall,
   [switch]$Check
 )
+$ErrorActionPreference = 'Stop'
+if ($Uninstall -and $Check) { throw '一次只能执行一个操作。' }
+$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+$CodexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CodexHome)
+$Root = Join-Path $CodexHome 'backups\codex-human-mode'
+$Initial = Join-Path $Root 'INITIAL'
+$Active = Join-Path $Root 'ACTIVE'
+$Agents = Join-Path $CodexHome 'AGENTS.md'
+$Config = Join-Path $CodexHome 'config.toml'
+$SourcePath = Join-Path $PSScriptRoot 'AGENTS.md'
+$StartMark = '<!-- codex-human-mode:start -->'
+$EndMark = '<!-- codex-human-mode:end -->'
+$Utf8 = [Text.UTF8Encoding]::new($false, $true)
+$BlockPattern = '^' + [regex]::Escape($StartMark) + '\r?\n[\s\S]*?^' + [regex]::Escape($EndMark) + '(?=\r?$)'
+$BlockRegex = [regex]::new($BlockPattern, [Text.RegularExpressions.RegexOptions]::Multiline)
 
-$ErrorActionPreference = "Stop"
-
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
-$BackupRoot = Join-Path $CodexHome "backups\codex-human-mode"
-$InitialDir = Join-Path $BackupRoot "INITIAL"
-$AgentsSrc = Join-Path $ScriptDir "AGENTS.md"
-$AgentsDst = Join-Path $CodexHome "AGENTS.md"
-$ConfigDst = Join-Path $CodexHome "config.toml"
-$StartMark = "<!-- codex-human-mode:start -->"
-$EndMark = "<!-- codex-human-mode:end -->"
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-function Get-TopVerbosity([string]$Path) {
-  if (-not (Test-Path $Path)) { return "" }
-  foreach ($line in Get-Content -Path $Path -Encoding UTF8) {
-    if ($line -match '^\s*\[') { break }
-    if ($line -match '^\s*model_verbosity\s*=') {
-      return $line.Trim()
-    }
+function Assert-SafePath([string]$Path, [switch]$Directory) {
+  # GetAttributes also checks reparse points. Never follow a link for a write.
+  try { $attr = [IO.File]::GetAttributes($Path) }
+  catch [IO.FileNotFoundException] { return }
+  catch [IO.DirectoryNotFoundException] { return }
+  if ($attr -band [IO.FileAttributes]::ReparsePoint) {
+    throw "$Path 是符号链接或重解析点，请手动处理。"
   }
-  return ""
+  if ([bool]($attr -band [IO.FileAttributes]::Directory) -ne [bool]$Directory) {
+    throw "文件或目录类型不正确：$Path"
+  }
 }
 
-function Invoke-SelfCheck {
-  Write-Host "▶ 正在执行本地离线自检（不消耗 Token）..." -ForegroundColor Cyan
-  $topVerb = Get-TopVerbosity -Path $ConfigDst
-
-  if ($topVerb -and $topVerb -match '"medium"') {
-    Write-Host "  ✅ config.toml 顶层配置正确: $topVerb" -ForegroundColor Green
-  } else {
-    Write-Host '  ❌ 未在 config.toml 顶层找到 model_verbosity = "medium"' -ForegroundColor Red
-    return $false
+function Read-Document([string]$Path) {
+  Assert-SafePath $Path
+  $text = ''
+  if (Test-Path -LiteralPath $Path -PathType Leaf) {
+    # Decode bytes explicitly: keep the BOM separate, and distinguish empty text from null.
+    $text = $Utf8.GetString([IO.File]::ReadAllBytes($Path))
   }
-
-  if (Test-Path $ConfigDst) {
-    $inSub = $false
-    $curSec = ""
-    $subMatches = New-Object System.Collections.Generic.List[string]
-    foreach ($line in Get-Content -Path $ConfigDst -Encoding UTF8) {
-      if ($line -match '^\s*\[') {
-        $inSub = $true
-        $curSec = $line.Trim()
-        continue
-      }
-      if ($inSub -and $line -match '^\s*model_verbosity\s*=') {
-        $subMatches.Add("$curSec -> $($line.Trim())")
-      }
-    }
-    if ($subMatches.Count -gt 0) {
-      Write-Host "  ⚠️ 提醒：检测到 config.toml 子分段中也设置了 model_verbosity，使用对应 profile 时会覆盖顶层设置：" -ForegroundColor Yellow
-      foreach ($m in $subMatches) { Write-Host "     $m" -ForegroundColor Yellow }
-    }
+  $prefix = ''
+  if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) {
+    $prefix = [string][char]0xFEFF
+    $text = $text.Substring(1)
   }
+  $eol = if ($text -cmatch '^[^\n]*\r\n') { "`r`n" } else { "`n" }
+  return @{ Text = $text; Prefix = $prefix; Eol = $eol }
+}
 
-  $agentsRaw = if (Test-Path $AgentsDst) { Get-Content -Raw -Path $AgentsDst -Encoding UTF8 } else { "" }
-  if ($null -eq $agentsRaw) { $agentsRaw = "" }
-  if ((Test-Path $AgentsDst) -and $agentsRaw.Contains($StartMark) -and $agentsRaw.Contains($EndMark)) {
-    Write-Host "  ✅ AGENTS.md 已无损注入自然中文模块: $AgentsDst" -ForegroundColor Green
-  } else {
-    Write-Host "  ❌ 未检测到完整的自然中文模块标记: $AgentsDst" -ForegroundColor Red
-    return $false
-  }
-
-  $overridePath = Join-Path $CodexHome "AGENTS.override.md"
-  if (Test-Path $overridePath) {
-    Write-Host "  ⚠️ 提醒：检测到 $overridePath，它会优先生效并覆盖同目录 AGENTS.md，请确认是否需要保留。" -ForegroundColor Yellow
-  }
-
-  if (Get-Command codex -ErrorAction SilentlyContinue) {
-    $prevCodexHome = $env:CODEX_HOME
-    $prevEAP = $ErrorActionPreference
-    try {
-      $env:CODEX_HOME = $CodexHome
-      $ErrorActionPreference = "Continue"
-      $out = (& codex debug prompt-input "ping" 2>$null | Out-String)
-    } catch {
-      $out = ""
-    } finally {
-      $ErrorActionPreference = $prevEAP
-      if ($null -eq $prevCodexHome) {
-        Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
-      } else {
-        $env:CODEX_HOME = $prevCodexHome
-      }
-    }
-    if ($out -and $out.Contains($StartMark)) {
-      Write-Host "  ✅ Codex CLI 解析通过，已确认自然中文模块注入模型" -ForegroundColor Green
-    } else {
-      Write-Host "  ⚠️ Codex CLI 自检未检测到注入，请重启客户端开新对话核对" -ForegroundColor Yellow
-    }
-  } else {
-    Write-Host "  ℹ️ 未检测到 codex CLI，已跳过 CLI 注入校验（Codex Desktop 重启后生效）" -ForegroundColor Gray
+function Test-Block([string]$Text) {
+  $starts = [regex]::Matches($Text, [regex]::Escape($StartMark)).Count
+  $ends = [regex]::Matches($Text, [regex]::Escape($EndMark)).Count
+  if (!$starts -and !$ends) { return $false }
+  if ($starts -ne 1 -or $ends -ne 1 -or !$BlockRegex.IsMatch($Text)) {
+    throw 'AGENTS.md 标记不完整、重复、乱序或没有独占整行，请手动检查。'
   }
   return $true
 }
 
-function Inject-AgentsBlock([string]$SrcPath, [string]$DstPath) {
-  $srcRaw = Get-Content -Raw -Path $SrcPath -Encoding UTF8
-  if ($null -eq $srcRaw) { $srcRaw = "" }
-  $body = $srcRaw.TrimEnd("`r", "`n")
-  $block = "$StartMark`n$body`n$EndMark"
-
-  if (-not (Test-Path $DstPath)) {
-    [System.IO.File]::WriteAllText($DstPath, "$block`n", $Utf8NoBom)
-    return
-  }
-
-  $existing = Get-Content -Raw -Path $DstPath -Encoding UTF8
-  if ($null -eq $existing -or [string]::IsNullOrWhiteSpace($existing)) {
-    [System.IO.File]::WriteAllText($DstPath, "$block`n", $Utf8NoBom)
-    return
-  }
-  $hasStart = $existing.Contains($StartMark)
-  $hasEnd = $existing.Contains($EndMark)
-
-  if (($hasStart -and -not $hasEnd) -or (-not $hasStart -and $hasEnd)) {
-    Write-Error "检测到 $DstPath 中的标记块不完整，已中止写入以保护你原有规则。"
-    exit 1
-  }
-
-  $pattern = [regex]::Escape($StartMark) + '[\s\S]*?' + [regex]::Escape($EndMark)
-  if ($hasStart -and $hasEnd) {
-    $updated = [regex]::Replace($existing, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $block }, 1)
-    [System.IO.File]::WriteAllText($DstPath, $updated, $Utf8NoBom)
+function Edit-Rules($Document, [string]$Source) {
+  $existing = $Document.Text
+  $eol = $Document.Eol
+  $present = Test-Block $existing
+  $pattern = $BlockPattern
+  if ($Uninstall) {
+    $pattern += '(?:\r?\n|\r?\z)'
+    $block = ''
   } else {
-    $combined = "$block`n`n$existing"
-    [System.IO.File]::WriteAllText($DstPath, $combined, $Utf8NoBom)
+    $body = [regex]::Replace($Source, '\r?\n', $eol)
+    if (!$body.EndsWith("`n")) { $body += $eol }
+    $block = $StartMark + $eol + $body + $EndMark
+    if (!$present) { return $Document.Prefix + $block + $eol + $existing }
   }
+  $evaluator = [Text.RegularExpressions.MatchEvaluator]{ param($m) $block }
+  $regex = [regex]::new($pattern, [Text.RegularExpressions.RegexOptions]::Multiline)
+  return $Document.Prefix + $regex.Replace($existing, $evaluator, 1)
 }
 
-function Remove-AgentsBlock([string]$DstPath) {
-  if (-not (Test-Path $DstPath)) { return }
-
-  $existing = Get-Content -Raw -Path $DstPath -Encoding UTF8
-  if ($null -eq $existing) { $existing = "" }
-  $hasStart = $existing.Contains($StartMark)
-  $hasEnd = $existing.Contains($EndMark)
-
-  if (-not $hasStart -and -not $hasEnd) {
-    Write-Host "  ℹ️ AGENTS.md 中未检测到自然中文模块标记，未改动" -ForegroundColor Gray
-    return
-  }
-  if (-not $hasStart -or -not $hasEnd) {
-    Write-Error "AGENTS.md 中的标记块不完整，为避免误删原有规则已跳过修改；请手动查看 $DstPath"
-    exit 1
-  }
-
-  $pattern = '(?m)^' + [regex]::Escape($StartMark) + '[\s\S]*?^' + [regex]::Escape($EndMark) + '\r?\n?\r?\n?'
-  $updated = [regex]::Replace($existing, $pattern, '', 1)
-  if ([string]::IsNullOrWhiteSpace($updated) -and (Test-Path (Join-Path $InitialDir "AGENTS.md.absent"))) {
-    Remove-Item -Force -ErrorAction SilentlyContinue $DstPath
-    Write-Host "  ✅ 已移除自然中文模块并清理空 AGENTS.md（安装前原本不存在）" -ForegroundColor Green
-  } else {
-    [System.IO.File]::WriteAllText($DstPath, $updated, $Utf8NoBom)
-    Write-Host "  ✅ 已精准移除自然中文模块（你原本和后续新增的 AGENTS.md 规则均完整保留）" -ForegroundColor Green
-  }
-}
-
-function Update-TopLevelVerbosity([string]$Path, [string]$TargetLine) {
-  if (-not (Test-Path $Path)) {
-    if ($TargetLine) {
-      [System.IO.File]::WriteAllText($Path, "$TargetLine`n", $Utf8NoBom)
-    }
-    return
-  }
-
-  $lines = Get-Content -Path $Path -Encoding UTF8
-  $out = New-Object System.Collections.Generic.List[string]
-  $inTop = $true
-  $handled = $false
-
-  foreach ($line in $lines) {
-    if ($inTop -and $line -match '^\s*\[') {
-      if (-not $handled -and $TargetLine) {
-        $out.Add($TargetLine)
-        $out.Add('')
-        $handled = $true
-      }
-      $inTop = $false
-    }
-    if ($inTop -and $line -match '^\s*model_verbosity\s*=') {
-      if (-not $handled -and $TargetLine) {
-        $out.Add($TargetLine)
-      }
-      $handled = $true
+# Match quoted tokens before comments, brackets and equals signs. A multiline
+# string at the top level cannot be safely edited by a line-based installer.
+$TokenPattern = @'
+"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|#.*|["'=\[\]]
+'@
+$Tokens = [regex]::new($TokenPattern)
+function Get-Top($Document) {
+  $result = @{ Line = ''; Index = -1; Length = 0; Medium = $false; Sub = $false }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $depth = 0
+  $section = $false
+  foreach ($row in [regex]::Matches($Document.Text, '[^\n]+(?:\n|\z)|\n')) {
+    $line = $row.Value.TrimEnd("`r", "`n")
+    if ($line -cmatch '^[ \t]*($|#)') { continue }
+    if (!$depth -and $line -cmatch '^[ \t]*\[') { $section = $true }
+    if ($section) {
+      if ($line -cmatch '^[ \t]*model_verbosity[ \t]*=') { $result.Sub = $true }
       continue
     }
-    $out.Add($line)
+    $nested = $depth -gt 0
+    $equals = -1
+    $stop = $line.Length
+    foreach ($token in $Tokens.Matches($line)) {
+      $value = $token.Value
+      if ($value.StartsWith('#')) { $stop = $token.Index; break }
+      if ($value -ceq '"""' -or $value -ceq "'''") {
+        throw 'config.toml 顶层含多行字符串，请手动修改。'
+      }
+      if ($value -ceq '"' -or $value -ceq "'") { throw 'config.toml 引号不匹配，请手动修改。' }
+      if ($value -ceq '=' -and $equals -lt 0) { $equals = $token.Index }
+      if ($value -ceq '[') { $depth++ }
+      if ($value -ceq ']') { $depth-- }
+      if ($depth -lt 0) { throw 'config.toml 方括号不匹配，请手动修改。' }
+    }
+    if ($nested) { continue }
+    if ($equals -lt 1) { throw 'config.toml 顶层键值格式无法识别，请手动修改。' }
+    $key = $line.Substring(0, $equals).Trim()
+    if ($key.Contains('\') -or !$key) { throw '顶层键名无法安全识别，请手动修改。' }
+    if ($key -cmatch '^"([^"]*)"$|^''([^'']*)''$') { $key = $key.Substring(1, $key.Length - 2) }
+    if (!$seen.Add($key)) { throw "config.toml 存在重复顶层键 $key，请手动修改。" }
+    if ($key -cne 'model_verbosity') { continue }
+    $rhs = $line.Substring($equals + 1, $stop - $equals - 1)
+    if ($rhs -cmatch '^[ \t]*("[^"]*"|''[^'']*'')[ \t]*$') {
+      $literal = $Matches[1]
+    } else { throw '顶层 model_verbosity 的写法无法安全处理，请手动修改。' }
+    $pos = $equals + 1 + $rhs.IndexOf($literal, [StringComparison]::Ordinal)
+    $result.Line = $line
+    $result.Index = $row.Index
+    $result.Length = $row.Length
+    $result.Eol = $row.Value.Substring($line.Length)
+    $result.Medium = $literal -ceq '"medium"' -or $literal -ceq "'medium'"
+    $result.Updated = $line.Substring(0, $pos + 1) + 'medium' + $line.Substring($pos + $literal.Length - 1)
   }
+  if ($depth) { throw 'config.toml 顶层数组没有闭合，请手动修改。' }
+  return $result
+}
 
-  if ($inTop -and -not $handled -and $TargetLine) {
-    $out.Add($TargetLine)
+function Edit-Config($Document, $Top, [string]$Original) {
+  $target = if ($Uninstall) { $Original } elseif ($Top.Index -lt 0) { 'model_verbosity = "medium"' } else { $Top.Updated }
+  $text = $Document.Text
+  if ($Top.Index -lt 0) {
+    if ($target.Length) { $text = $target + $Document.Eol + $text }
+  } else {
+    if ($target.Length) { $target += $Top.Eol }
+    $text = $text.Remove($Top.Index, $Top.Length).Insert($Top.Index, $target)
   }
+  return $Document.Prefix + $text
+}
 
-  $content = ($out -join "`n")
-  if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { $content += "`n" }
-  [System.IO.File]::WriteAllText($Path, $content, $Utf8NoBom)
+function Invoke-SelfCheck {
+  $top = Get-Top (Read-Document $Config)
+  if (!$top.Medium) { throw 'config.toml 顶层 model_verbosity 不是 medium。' }
+  if (!(Test-Block (Read-Document $Agents).Text)) { throw '未找到完整的 AGENTS.md 模块。' }
+  Write-Host '✅ 顶层配置和 AGENTS.md 标记检查通过。'
+  if ($top.Sub) { Write-Warning '子分段也有 model_verbosity，使用对应 profile 时请核对。' }
+  if (Test-Path -LiteralPath (Join-Path $CodexHome 'AGENTS.override.md')) {
+    Write-Warning '同目录的 AGENTS.override.md 可能覆盖全局规则，请核对。'
+  }
+  if (!(Get-Command codex -ErrorAction SilentlyContinue)) {
+    Write-Warning '找不到 codex CLI，仅通过本地文件检查。'
+    return
+  }
+  $prevHome = $env:CODEX_HOME
+  $prevEAP = $ErrorActionPreference
+  try {
+    $env:CODEX_HOME = $CodexHome
+    $ErrorActionPreference = 'Continue'
+    $out = & codex debug prompt-input ping 2>&1 | Out-String
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEAP
+    if ($null -eq $prevHome) { Remove-Item -LiteralPath Env:CODEX_HOME -ErrorAction SilentlyContinue }
+    else { $env:CODEX_HOME = $prevHome }
+  }
+  if ($exitCode -ne 0) {
+    if ($out -match 'not (logged|signed) in|please (log|sign) in|login required|authentication required|未登录') {
+      Write-Warning 'Codex CLI 尚未登录，仅通过本地文件检查。'
+      return
+    }
+    throw "codex debug prompt-input 执行失败（退出码 $exitCode）。请检查 CLI 版本、配置和目录权限。"
+  }
+  if (!$out -or !$out.Contains($StartMark) -or !$out.Contains($EndMark)) {
+    throw 'CLI 输出中没有完整模块，请检查 AGENTS.override.md 和配置目录。'
+  }
+  Write-Host '✅ Codex CLI 的提示内容中已找到模块。'
+}
+
+function Get-Manifest([string]$Directory) {
+  $result = 'v1'
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    foreach ($name in 'AGENTS.md','config.toml','orig_top_verbosity.txt') {
+      $path = Join-Path $Directory $name
+      Assert-SafePath $path
+      Assert-SafePath "$path.absent"
+      $exists = Test-Path -LiteralPath $path -PathType Leaf
+      $absent = Test-Path -LiteralPath "$path.absent" -PathType Leaf
+      if ($exists -and !$absent) {
+        $hash = $sha.ComputeHash([IO.File]::ReadAllBytes($path))
+        $result += ' ' + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+      } elseif (!$exists -and $absent -and $name -ne 'orig_top_verbosity.txt' -and
+                (Get-Item -Force -LiteralPath "$path.absent").Length -eq 0) {
+        $result += ' absent'
+      } else { throw '本轮安装记录 ACTIVE 不完整，请对照备份手动处理。' }
+    }
+  } finally { $sha.Dispose() }
+  return $result
+}
+
+function Get-Plan {
+  $rules = Read-Document $Agents
+  $present = Test-Block $rules.Text
+  $original = ''
+  $sourceText = ''
+  Assert-SafePath $Config
+  Assert-SafePath $Active -Directory
+  if ($present) {
+    $flag = Join-Path $Active 'installed.flag'
+    Assert-SafePath $flag
+    if (!(Test-Path -LiteralPath $flag -PathType Leaf) -or
+        [IO.File]::ReadAllText($flag, $Utf8) -cne (Get-Manifest $Active)) {
+      throw '本轮安装记录 ACTIVE 缺失或损坏，无法确定原配置。请对照备份手动处理。'
+    }
+    $original = [IO.File]::ReadAllText((Join-Path $Active 'orig_top_verbosity.txt'), $Utf8)
+  } elseif (Test-Path -LiteralPath $Active) {
+    throw '有本轮安装记录，但 AGENTS.md 中没有对应模块，请先核对备份。'
+  } elseif ($Uninstall) {
+    Write-Host '未安装或已经卸载，无需卸载。'
+    return $null
+  }
+  if (!$Uninstall) {
+    if ($SourcePath -eq $Agents) { throw '源文件和目标文件相同，无法安装。' }
+    $sourceText = (Read-Document $SourcePath).Text
+    if ([string]::IsNullOrWhiteSpace($sourceText) -or $sourceText.Contains($StartMark) -or $sourceText.Contains($EndMark)) {
+      throw '源 AGENTS.md 丢失、为空或含管理标记，请重新下载完整仓库。'
+    }
+  }
+  $cfg = Read-Document $Config
+  $top = Get-Top $cfg
+  return @{
+    Present = $present
+    Before = $top.Line
+    Original = $original
+    Rules = Edit-Rules $rules $sourceText
+    Config = Edit-Config $cfg $top $original
+  }
+}
+
+function New-Snapshot([string]$Directory, [string]$Before) {
+  [void][IO.Directory]::CreateDirectory($Directory)
+  foreach ($name in 'AGENTS.md','config.toml') {
+    $path = Join-Path $CodexHome $name
+    $dest = Join-Path $Directory $name
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+      Copy-Item -LiteralPath $path -Destination $dest
+    } else { [IO.File]::WriteAllText("$dest.absent", '', $Utf8) }
+  }
+  [IO.File]::WriteAllText((Join-Path $Directory 'orig_top_verbosity.txt'), $Before, $Utf8)
+}
+
+function Publish-Snapshot([string]$Destination, [switch]$Current) {
+  $stage = Join-Path $lock 'snapshot'
+  [void][IO.Directory]::CreateDirectory($stage)
+  foreach ($item in Get-ChildItem -Force -LiteralPath $backup) {
+    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $stage $item.Name)
+  }
+  if ($Current) {
+    [IO.File]::WriteAllText((Join-Path $stage 'installed.flag'), (Get-Manifest $stage), $Utf8)
+  }
+  [IO.Directory]::Move($stage, $Destination)
+}
+
+# A replacement and its rollback copy stay on the same filesystem.
+function Set-AtomicFile([string]$Candidate, [string]$Target, [string]$Old) {
+  Assert-SafePath $Target
+  if (Test-Path -LiteralPath $Target) { [IO.File]::Replace($Candidate, $Target, $Old) }
+  else { [IO.File]::Move($Candidate, $Target) }
+}
+
+function Set-Target([string]$Name, [string]$Candidate) {
+  $target = Join-Path $CodexHome $Name
+  $old = Join-Path $work "old.$Name"
+  Assert-SafePath $target
+  $saved = Join-Path $backup $Name
+  if (Test-Path -LiteralPath "$saved.absent") {
+    if (Test-Path -LiteralPath $target) { throw "$Name 刚被其他程序创建，请重试。" }
+  } elseif (![string]::Equals($Utf8.GetString([IO.File]::ReadAllBytes($saved)),
+                             $Utf8.GetString([IO.File]::ReadAllBytes($target)), [StringComparison]::Ordinal)) {
+    throw "$Name 刚被其他程序修改，请重试。"
+  }
+  if ($Uninstall -and (Get-Item -LiteralPath $Candidate -Force).Length -eq 0 -and
+      (Test-Path -LiteralPath (Join-Path $Active "$Name.absent"))) {
+    if (Test-Path -LiteralPath $target) { [IO.File]::Move($target, $old) }
+  } else { Set-AtomicFile $Candidate $target $old }
+}
+
+function Undo-Target([string]$Name) {
+  $old = Join-Path $work "old.$Name"
+  $target = Join-Path $CodexHome $Name
+  if (Test-Path -LiteralPath $old) {
+    Set-AtomicFile $old $target (Join-Path $work "discard.$Name")
+  } elseif (Test-Path -LiteralPath $target) {
+    Remove-Item -Force -LiteralPath $target
+  }
 }
 
 if ($Check) {
-  if (Invoke-SelfCheck) { exit 0 } else { exit 1 }
-}
-
-if ($Uninstall) {
-  Remove-AgentsBlock -DstPath $AgentsDst
-
-  if ((Test-Path (Join-Path $InitialDir "config.toml.absent")) -and (Test-Path $ConfigDst)) {
-    Update-TopLevelVerbosity -Path $ConfigDst -TargetLine ""
-    $rem = Get-Content -Raw -Path $ConfigDst -Encoding UTF8
-    if ([string]::IsNullOrWhiteSpace($rem)) {
-      Remove-Item -Force -ErrorAction SilentlyContinue $ConfigDst
-      Write-Host "  ✅ 已清理新创建的 config.toml（安装前原本不存在）" -ForegroundColor Green
-    } else {
-      Write-Host "  ✅ 已移除顶层 model_verbosity（保留你安装后新增的 config.toml 配置）" -ForegroundColor Green
-    }
-  } elseif (Test-Path $ConfigDst) {
-    $origVerb = ""
-    $origFile = Join-Path $InitialDir "orig_top_verbosity.txt"
-    if (Test-Path $origFile) {
-      $origRaw = Get-Content -Raw -Path $origFile -Encoding UTF8
-      $origVerb = if ($null -eq $origRaw) { "" } else { $origRaw.Trim() }
-    }
-    Update-TopLevelVerbosity -Path $ConfigDst -TargetLine $origVerb
-    if ($origVerb) {
-      Write-Host "  ✅ 已将 config.toml 顶层还原为: $origVerb（其余配置未动）" -ForegroundColor Green
-    } else {
-      Write-Host "  ✅ 已移除 config.toml 顶层 model_verbosity（恢复默认，其余配置未动）" -ForegroundColor Green
-    }
-  }
-
-  if (Test-Path $InitialDir) {
-    Write-Host "  ℹ️ 首次安装前的完整原始备份仍保存在: $InitialDir" -ForegroundColor Gray
-  }
-  Write-Host "🎉 卸载完成！请彻底重启 Codex 客户端使变更生效。" -ForegroundColor Green
+  Invoke-SelfCheck
   exit 0
 }
-
-if (-not (Test-Path $AgentsSrc)) {
-  Write-Error "找不到源文件: $AgentsSrc"
-  exit 1
+foreach ($dir in @((Join-Path $CodexHome 'backups'), $Root, $Initial)) {
+  Assert-SafePath $dir -Directory
 }
+$plan = Get-Plan
+if ($null -eq $plan) { exit 0 }
 
-New-Item -ItemType Directory -Force -Path $CodexHome, $BackupRoot | Out-Null
-$ts = Get-Date -Format "yyyyMMdd-HHmmss"
-$bdir = Join-Path $BackupRoot $ts
-New-Item -ItemType Directory -Force -Path $bdir | Out-Null
-
-if (Test-Path $AgentsDst) {
-  Copy-Item -Force $AgentsDst (Join-Path $bdir "AGENTS.md")
-} else {
-  New-Item -ItemType File -Force (Join-Path $bdir "AGENTS.md.absent") | Out-Null
+$id = [guid]::NewGuid().ToString('N')
+$work = Join-Path $CodexHome ".human-mode.$id"
+$nextA = Join-Path $CodexHome ".AGENTS.md.$id"
+$nextC = Join-Path $CodexHome ".config.toml.$id"
+$backup = Join-Path $Root ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $id)
+$lock = Join-Path $Root '.lock'
+$pendingLock = Join-Path $Root ".lock.$id"
+$locked = $created = $changedA = $changedC = $committed = $rollbackFailed = $false
+try {
+  [void][IO.Directory]::CreateDirectory($pendingLock)
+  try { [IO.Directory]::Move($pendingLock, $lock) }
+  catch { throw "无法取得安装锁，请检查其他安装任务或目录权限：$lock" }
+  $locked = $true
+  $plan = Get-Plan
+  if ($null -eq $plan) { exit 0 }
+  [void][IO.Directory]::CreateDirectory($work)
+  New-Snapshot $backup $plan.Before
+  Write-Host "已备份到 $backup"
+  $latest = Join-Path $lock 'LATEST'
+  [IO.File]::WriteAllText($latest, $backup, $Utf8)
+  Set-AtomicFile $latest (Join-Path $Root 'LATEST') (Join-Path $lock 'old.LATEST')
+  [IO.File]::WriteAllText($nextA, $plan.Rules, $Utf8)
+  [IO.File]::WriteAllText($nextC, $plan.Config, $Utf8)
+  $hasBlock = Test-Block (Read-Document $nextA).Text
+  $nextTop = Get-Top (Read-Document $nextC)
+  if ($Uninstall) {
+    if ($hasBlock -or $nextTop.Line -cne $plan.Original) { throw '无法准确还原配置。' }
+  } elseif (!$hasBlock -or !$nextTop.Medium) { throw '候选文件校验失败。' }
+  if (!$plan.Present) {
+    if (!(Test-Path -LiteralPath $Initial)) { Publish-Snapshot $Initial }
+    Publish-Snapshot $Active -Current
+    $created = $true
+  }
+  Set-Target 'AGENTS.md' $nextA
+  $changedA = $true
+  Set-Target 'config.toml' $nextC
+  $changedC = $true
+  if ($Uninstall) {
+    if ((Test-Block (Read-Document $Agents).Text) -or (Get-Top (Read-Document $Config)).Line -cne $plan.Original) {
+      throw '卸载后校验失败。'
+    }
+    [IO.Directory]::Move($Active, (Join-Path $backup 'previous-state'))
+  } else { Invoke-SelfCheck }
+  $committed = $true
+} finally {
+  if (!$committed) {
+    if ($changedC) {
+      try { Undo-Target 'config.toml' } catch { $rollbackFailed = $true }
+    }
+    if ($changedA) {
+      try { Undo-Target 'AGENTS.md' } catch { $rollbackFailed = $true }
+    }
+    if ($created -and !$rollbackFailed) {
+      try { Remove-Item -LiteralPath $Active -Recurse -Force } catch { $rollbackFailed = $true }
+    }
+    if ($rollbackFailed) { Write-Warning "回滚未完成，请从 $backup 恢复。临时文件保留在 $work" }
+    elseif ($changedA -or $changedC) { Write-Warning "已回滚这次修改。备份在 $backup" }
+  }
+  foreach ($temp in $nextA, $nextC) {
+    if (Test-Path -LiteralPath $temp) { Remove-Item -Force -LiteralPath $temp }
+  }
+  if (!$rollbackFailed -and (Test-Path -LiteralPath $work)) {
+    Remove-Item -LiteralPath $work -Recurse -Force
+  }
+  if ($locked) { Remove-Item -LiteralPath $lock -Recurse -Force }
+  elseif (Test-Path -LiteralPath $pendingLock) { Remove-Item -LiteralPath $pendingLock -Recurse -Force }
 }
-
-if (Test-Path $ConfigDst) {
-  Copy-Item -Force $ConfigDst (Join-Path $bdir "config.toml")
-} else {
-  New-Item -ItemType File -Force (Join-Path $bdir "config.toml.absent") | Out-Null
-}
-
-if (-not (Test-Path $InitialDir)) {
-  New-Item -ItemType Directory -Force -Path $InitialDir | Out-Null
-  Copy-Item -Force (Join-Path $bdir "*") $InitialDir
-  $origVerb = Get-TopVerbosity -Path $ConfigDst
-  [System.IO.File]::WriteAllText((Join-Path $InitialDir "orig_top_verbosity.txt"), $origVerb, $Utf8NoBom)
-}
-
-[System.IO.File]::WriteAllText((Join-Path $BackupRoot "LATEST"), $bdir, $Utf8NoBom)
-Write-Host "▶ 已备份当前配置到: $bdir" -ForegroundColor Cyan
-
-Inject-AgentsBlock -SrcPath $AgentsSrc -DstPath $AgentsDst
-Update-TopLevelVerbosity -Path $ConfigDst -TargetLine 'model_verbosity = "medium"'
-Write-Host '▶ 已无损注入自然中文模块（保留你原有的 AGENTS.md 规则），并在 config.toml 顶层设置 model_verbosity = "medium"' -ForegroundColor Cyan
-
-Invoke-SelfCheck | Out-Null
-
-Write-Host ""
-Write-Host "🎉 部署完成！请彻底重启 Codex 客户端（或重开终端），新建空白对话开始体验。" -ForegroundColor Green
-Write-Host "   如需随时卸载，运行: .\install.ps1 -Uninstall" -ForegroundColor Gray
+if ($Uninstall) { Write-Host '🎉 卸载完成！请重启 Codex 并新建对话。' }
+else { Write-Host '🎉 部署完成！请重启 Codex 并新建对话。卸载用 .\install.ps1 -Uninstall' }

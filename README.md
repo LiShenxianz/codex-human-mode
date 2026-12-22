@@ -33,7 +33,7 @@
 
 ### 方法一：零门槛懒人装法（直接抄这句发给 Codex）
 ```text
-帮我按这个仓库的 README 安装 Codex 说人话套件（https://github.com/LiShenxianz/codex-human-mode），用一键脚本无损安装，装完做一下自检。
+帮我按这个仓库的 README 安装 Codex 说人话套件（https://github.com/LiShenxianz/codex-human-mode）。先确认系统和 Codex 配置目录，备份后跑对应脚本。装完单独跑一次自检，确认原来的规则还在。没权限、检查失败或没法验证就直说，别当成安装成功。最后告诉我装在哪儿、怎么卸载。
 ```
 
 ### 方法二：终端一键安装（10 秒搞定）
@@ -53,6 +53,9 @@ cd codex-human-mode
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
+- **没装 Git / 需要升级**：也可以直接点右上角 **Code → Download ZIP** 解压运行；已经下载过仓库的，在目录里跑 `git pull --ff-only` 后重跑脚本即可无损升级（Windows 和 WSL 分开用时，在哪边用 Codex 就在哪边装）。
+- **单独自检**：Mac / Linux 跑 `./install.sh --check`，Windows 跑 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Check`。
+
 ### 一键还原（后悔药）
 - macOS / Linux：`./install.sh --uninstall`
 - Windows：`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall`
@@ -64,12 +67,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 手动安装（不想跑脚本也可以 2 步搞定）
 
-1. 打开 `~/.codex/config.toml`（Windows 为 `%USERPROFILE%\.codex\config.toml`），在**文件最顶部（所有 `[...]` 节头之前）**新增一行：
+先备份 `config.toml` 和 `AGENTS.md`。如果你自己设过 `CODEX_HOME`，这两个文件都去那个目录找。
+
+1. 打开 `~/.codex/config.toml`（Windows 为 `%USERPROFILE%\.codex\config.toml`），先看**第一个 `[...]` 节头之前**有没有 `model_verbosity`。键名带单引号、双引号也算。**有就只改原来的值，没有才在文件开头加一行**，别写两遍：
    ```toml
    model_verbosity = "medium"
    ```
    > ⚠️ **头号避坑**：千万不要粘在文件底部的 `[plugins...]` 或 `[desktop]` 下面，否则会被配置文件当成子项吃掉，直接白改。
 2. 打开 `~/.codex/AGENTS.md`（没有就新建一个），把本仓库 [AGENTS.md](./AGENTS.md) 里的内容粘贴到最前面，保留你原本的其他规则即可。
+
+**手动装的也要手动卸。** 删掉自己粘贴的那段规则，再把 `model_verbosity` 改回原值。如果是你新加的，就删掉这一行。卸载脚本认不出手动粘贴的内容。
 
 ---
 

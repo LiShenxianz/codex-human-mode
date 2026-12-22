@@ -1,319 +1,413 @@
 #!/usr/bin/env bash
+# macOS Bash 3.2 / Linux. Only modify the global rules block and top-level verbosity.
 set -euo pipefail
-
-# Codex (GPT-6.3 Astra) Human-Mode Installer (macOS / Linux)
-# Non-destructive block injection & precision uninstall:
-#   - Preserves your existing AGENTS.md rules on install, upgrade, AND uninstall
-#   - Preserves subsequent config.toml edits on uninstall by only reverting top-level model_verbosity
-# Supports:
-#   ./install.sh              -> Backup (preserves INITIAL snapshot), inject/update block, set top-level model_verbosity = "medium", self-check
-#   ./install.sh --uninstall  -> Remove only the injected AGENTS.md block and revert top-level model_verbosity cleanly
-#   ./install.sh --check      -> Run offline self-check without modifying files
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
-BACKUP_ROOT="$CODEX_HOME_DIR/backups/codex-human-mode"
-AGENTS_SRC="$SCRIPT_DIR/AGENTS.md"
-AGENTS_DST="$CODEX_HOME_DIR/AGENTS.md"
-CONFIG_DST="$CODEX_HOME_DIR/config.toml"
-START_MARK="<!-- codex-human-mode:start -->"
-END_MARK="<!-- codex-human-mode:end -->"
-
-usage() {
-  cat <<'EOF'
-用法:
-  ./install.sh              无损注入 Codex“说人话”模块并开启 model_verbosity = "medium"（保留你原有 AGENTS.md 与 config.toml）
-  ./install.sh --uninstall  精准卸载注入模块并还原顶层 model_verbosity（保留你安装后新增的其他规则与配置）
-  ./install.sh --check      仅执行本地离线自检（不修改文件）
-EOF
-}
-
-extract_top_verbosity() {
-  local cfg="$1"
-  if [[ ! -f "$cfg" ]]; then
-    return 0
-  fi
-  awk '/^[[:space:]]*\[/{exit} /^[[:space:]]*model_verbosity[[:space:]]*=/{print $0; exit}' "$cfg" 2>/dev/null || true
-}
-
-check_setup() {
-  echo "▶ 正在执行本地离线自检（不消耗 Token）..."
-  local top_verb
-  top_verb="$(extract_top_verbosity "$CONFIG_DST")"
-  if [[ "$top_verb" == *'"medium"'* ]]; then
-    echo "  ✅ config.toml 顶层配置正确: $top_verb"
-  else
-    echo "  ❌ 未在 config.toml 顶层找到 model_verbosity = \"medium\""
-    return 1
-  fi
-
-  local sub_verb
-  sub_verb="$(awk 'BEGIN{in_sub=0} /^[[:space:]]*\[/{in_sub=1; sec=$0; next} in_sub && /^[[:space:]]*model_verbosity[[:space:]]*=/{print sec " -> " $0}' "$CONFIG_DST" 2>/dev/null || true)"
-  if [[ -n "$sub_verb" ]]; then
-    echo "  ⚠️ 提醒：检测到 config.toml 子分段（如 profile）中也设置了 model_verbosity，使用对应 profile 时会覆盖顶层设置："
-    printf '%s\n' "$sub_verb" | sed 's/^/     /'
-  fi
-
-  if [[ -f "$AGENTS_DST" ]] && grep -Fq "$START_MARK" "$AGENTS_DST" && grep -Fq "$END_MARK" "$AGENTS_DST"; then
-    echo "  ✅ AGENTS.md 已无损注入自然中文模块: $AGENTS_DST"
-  else
-    echo "  ❌ 未检测到完整的自然中文模块标记: $AGENTS_DST"
-    return 1
-  fi
-
-  if [[ -f "$CODEX_HOME_DIR/AGENTS.override.md" ]]; then
-    echo "  ⚠️ 提醒：检测到 $CODEX_HOME_DIR/AGENTS.override.md，它会优先生效并覆盖同目录 AGENTS.md，请确认是否需要保留。"
-  fi
-
-  if command -v codex >/dev/null 2>&1; then
-    if CODEX_HOME="$CODEX_HOME_DIR" codex debug prompt-input "ping" 2>/dev/null | grep -Fq "$START_MARK"; then
-      echo "  ✅ Codex CLI 解析通过，已确认自然中文模块注入模型"
-    else
-      echo "  ⚠️ Codex CLI 自检未检测到注入（可能是未登录或 CLI 版本差异），请重启客户端开新对话核对"
-    fi
-  else
-    echo "  ℹ️ 未在 PATH 中检测到 codex CLI，已跳过 CLI 注入校验（Codex Desktop 重启后生效）"
-  fi
-}
-
-inject_agents_block() {
-  local src="$1"
-  local dst="$2"
-  local tmp_src tmp_file
-  tmp_src="$(mktemp)"
-  tmp_file="$(mktemp)"
-
-  # Normalize source so END_MARK is always guaranteed to sit on its own line
-  awk '{print}' "$src" > "$tmp_src"
-
-  if [[ ! -f "$dst" ]]; then
-    {
-      printf '%s\n' "$START_MARK"
-      cat "$tmp_src"
-      printf '%s\n' "$END_MARK"
-    } > "$dst"
-    rm -f "$tmp_src" "$tmp_file"
-    return 0
-  fi
-
-  local has_start=0 has_end=0
-  grep -Fqx "$START_MARK" "$dst" && has_start=1 || true
-  grep -Fqx "$END_MARK" "$dst" && has_end=1 || true
-
-  if [[ "$has_start" -eq 1 && "$has_end" -eq 0 ]] || [[ "$has_start" -eq 0 && "$has_end" -eq 1 ]]; then
-    rm -f "$tmp_src" "$tmp_file"
-    echo "❌ 检测到 $dst 中的标记块不完整（缺少配对的 start/end 标记），已中止写入以保护你原有规则。" >&2
-    exit 1
-  fi
-
-  if [[ "$has_start" -eq 1 && "$has_end" -eq 1 ]]; then
-    awk -v start="$START_MARK" -v end="$END_MARK" -v src="$tmp_src" '
-      $0 == start && !done_once {
-        print start
-        while ((getline line < src) > 0) print line
-        close(src)
-        print end
-        in_block = 1
-        done_once = 1
-        next
-      }
-      $0 == end && in_block {
-        in_block = 0
-        next
-      }
-      !in_block { print }
-    ' "$dst" > "$tmp_file"
-    cat "$tmp_file" > "$dst"
-  else
-    {
-      printf '%s\n' "$START_MARK"
-      cat "$tmp_src"
-      printf '%s\n\n' "$END_MARK"
-      cat "$dst"
-    } > "$tmp_file"
-    cat "$tmp_file" > "$dst"
-  fi
-  rm -f "$tmp_src" "$tmp_file"
-}
-
-remove_agents_block() {
-  local dst="$1"
-  if [[ ! -f "$dst" ]]; then
-    return 0
-  fi
-
-  local has_start=0 has_end=0
-  grep -Fqx "$START_MARK" "$dst" && has_start=1 || true
-  grep -Fqx "$END_MARK" "$dst" && has_end=1 || true
-
-  if [[ "$has_start" -eq 0 && "$has_end" -eq 0 ]]; then
-    echo "  ℹ️ AGENTS.md 中未检测到自然中文模块标记，未改动"
-    return 0
-  fi
-
-  if [[ "$has_start" -ne 1 || "$has_end" -ne 1 ]]; then
-    echo "  ❌ AGENTS.md 中的标记块不完整，为避免误删原有规则，已跳过自动修改；请手动查看 $dst" >&2
-    return 1
-  fi
-
-  local tmp_file
-  tmp_file="$(mktemp)"
-  awk -v start="$START_MARK" -v end="$END_MARK" '
-    $0 == start && !in_block {
-      in_block = 1
-      skip_blank = 1
-      next
-    }
-    $0 == end && in_block {
-      in_block = 0
-      next
-    }
-    !in_block {
-      if (skip_blank && $0 ~ /^[[:space:]]*$/) {
-        skip_blank = 0
-        next
-      }
-      skip_blank = 0
-      print
-    }
-  ' "$dst" > "$tmp_file"
-
-  if [[ ! -s "$tmp_file" ]] && [[ -f "$BACKUP_ROOT/INITIAL/AGENTS.md.absent" ]]; then
-    rm -f "$dst"
-    echo "  ✅ 已移除自然中文模块并清理空 AGENTS.md（安装前原本不存在）"
-  else
-    cat "$tmp_file" > "$dst"
-    echo "  ✅ 已精准移除自然中文模块（你原本和后续新增的 AGENTS.md 规则均完整保留）"
-  fi
-  rm -f "$tmp_file"
-}
-
-update_top_level_verbosity() {
-  local cfg="$1"
-  local target_line="${2-}"
-
-  if [[ ! -f "$cfg" ]]; then
-    if [[ -n "$target_line" ]]; then
-      printf '%s\n' "$target_line" > "$cfg"
-      chmod 600 "$cfg" 2>/dev/null || true
-    fi
-    return 0
-  fi
-
-  local tmp_file
-  tmp_file="$(mktemp)"
-  local prev_blank=0
-  awk -v target="$target_line" '
-    BEGIN { in_top = 1; handled = 0; prev = "" }
-    /^[[:space:]]*\[/ {
-      if (in_top && !handled && target != "") {
-        print target
-        if (prev !~ /^[[:space:]]*$/) print ""
-        handled = 1
-      }
-      in_top = 0
-    }
-    in_top && /^[[:space:]]*model_verbosity[[:space:]]*=/ {
-      if (!handled && target != "") {
-        print target
-        prev = target
-      }
-      handled = 1
-      next
-    }
-    { print; prev = $0 }
-    END {
-      if (in_top && !handled && target != "") {
-        print target
-      }
-    }
-  ' "$cfg" > "$tmp_file"
-  cat "$tmp_file" > "$cfg"
-  rm -f "$tmp_file"
-}
-
-do_install() {
-  if [[ ! -f "$AGENTS_SRC" ]]; then
-    echo "❌ 找不到源文件: $AGENTS_SRC"
-    exit 1
-  fi
-
-  mkdir -p "$CODEX_HOME_DIR" "$BACKUP_ROOT"
-  local ts bdir
-  ts="$(date +%Y%m%d-%H%M%S)"
-  bdir="$BACKUP_ROOT/$ts"
-  mkdir -p "$bdir"
-
-  if [[ -f "$AGENTS_DST" ]]; then
-    cp -p "$AGENTS_DST" "$bdir/AGENTS.md"
-  else
-    touch "$bdir/AGENTS.md.absent"
-  fi
-
-  if [[ -f "$CONFIG_DST" ]]; then
-    cp -p "$CONFIG_DST" "$bdir/config.toml"
-  else
-    touch "$bdir/config.toml.absent"
-  fi
-
-  # Save permanent first-install snapshot & original top-level model_verbosity once
-  if [[ ! -d "$BACKUP_ROOT/INITIAL" ]]; then
-    mkdir -p "$BACKUP_ROOT/INITIAL"
-    cp -p "$bdir/"* "$BACKUP_ROOT/INITIAL/"
-    local orig_verb
-    orig_verb="$(extract_top_verbosity "$CONFIG_DST")"
-    printf '%s' "$orig_verb" > "$BACKUP_ROOT/INITIAL/orig_top_verbosity.txt"
-  fi
-
-  echo "$bdir" > "$BACKUP_ROOT/LATEST"
-  echo "▶ 已备份当前配置到: $bdir"
-
-  inject_agents_block "$AGENTS_SRC" "$AGENTS_DST"
-  update_top_level_verbosity "$CONFIG_DST" 'model_verbosity = "medium"'
-
-  echo "▶ 已无损注入自然中文模块（保留你原有的 AGENTS.md 规则），并在 config.toml 顶层设置 model_verbosity = \"medium\""
-  check_setup || true
-
-  echo ""
-  echo "🎉 部署完成！请彻底重启 Codex 客户端（或重开终端），新建空白对话开始体验。"
-  echo "   如需随时卸载，运行: ./install.sh --uninstall"
-}
-
-do_uninstall() {
-  remove_agents_block "$AGENTS_DST"
-
-  if [[ -f "$BACKUP_ROOT/INITIAL/config.toml.absent" ]] && [[ -f "$CONFIG_DST" ]]; then
-    # Only remove config.toml if our verbosity line was the sole content; otherwise just remove that line
-    update_top_level_verbosity "$CONFIG_DST" ""
-    if [[ -z "$(tr -d '[:space:]' < "$CONFIG_DST")" ]]; then
-      rm -f "$CONFIG_DST"
-      echo "  ✅ 已清理新创建的 config.toml（安装前原本不存在）"
-    else
-      echo "  ✅ 已移除顶层 model_verbosity（保留你安装后新增的 config.toml 配置）"
-    fi
-  elif [[ -f "$CONFIG_DST" ]]; then
-    local orig_verb=""
-    if [[ -f "$BACKUP_ROOT/INITIAL/orig_top_verbosity.txt" ]]; then
-      orig_verb="$(cat "$BACKUP_ROOT/INITIAL/orig_top_verbosity.txt")"
-    fi
-    update_top_level_verbosity "$CONFIG_DST" "$orig_verb"
-    if [[ -n "$orig_verb" ]]; then
-      echo "  ✅ 已将 config.toml 顶层还原为: ${orig_verb}（其余配置未动）"
-    else
-      echo "  ✅ 已移除 config.toml 顶层 model_verbosity（恢复默认，其余配置未动）"
-    fi
-  fi
-
-  if [[ -d "$BACKUP_ROOT/INITIAL" ]]; then
-    echo "  ℹ️ 首次安装前的完整原始备份仍保存在: $BACKUP_ROOT/INITIAL"
-  fi
-  echo "🎉 卸载完成！请彻底重启 Codex 客户端使变更生效。"
-}
+umask 077
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+home="${CODEX_HOME:-$HOME/.codex}"
+[[ "$home" = /* ]] || home="$PWD/$home"
+root="$home/backups/codex-human-mode"
+active="$root/ACTIVE"
+agents="$home/AGENTS.md"
+config="$home/config.toml"
+source_file="$SCRIPT_DIR/AGENTS.md"
+start='<!-- codex-human-mode:start -->'
+end='<!-- codex-human-mode:end -->'
+bom=$'\xef\xbb\xbf'
+fail() { printf '❌ %s\n' "$*" >&2; exit 1; }
 
 case "${1:-}" in
-  "" ) do_install ;;
-  --uninstall ) do_uninstall ;;
-  --check ) check_setup ;;
-  -h|--help ) usage ;;
-  * ) echo "未知参数: $1"; usage; exit 1 ;;
+  '') action=install ;;
+  --uninstall) action=remove ;;
+  --check) action=check ;;
+  -h|--help) echo '用法：./install.sh [--check | --uninstall]'; exit 0 ;;
+  *) fail "未知参数：$1" ;;
 esac
+[[ $# -le 1 ]] || fail '一次只能执行一个操作。'
+
+safe_file() {
+  [[ ! -L "$1" ]] || fail "$1 是符号链接，请手动处理，未跟随链接写入。"
+  [[ ! -e "$1" || ( -f "$1" && -r "$1" ) ]] || fail "无法安全读取普通文件：$1"
+}
+# awk strips record separators. Remember the last one so unrelated text is byte-preserved.
+text_filter() {
+  local file="$1" op="$2" last=''
+  if [[ -f "$file" ]]; then
+    last="$(tail -c 1 "$file" | wc -l)"
+  else
+    file=/dev/null
+  fi
+  OP="$op" FINAL_LF="$last" BOM="$bom" START_MARK="$start" END_MARK="$end" \
+    SRC="$source_file" LC_ALL=C awk '
+    function bad(msg) { print "❌ " msg > "/dev/stderr"; failed=1; exit 1 }
+    function flush_line(i) { printf "%s%s", line[i], sep[i] }
+    function body(    s,r,n) {
+      printf "%s%s", sm,eol
+      while ((r=getline s < src)>0) {
+        if (++n==1 && index(s,bom)==1) s=substr(s,4)
+        sub(/\r$/,"",s)
+        printf "%s%s",s,eol
+      }
+      close(src)
+      if (r<0 || !n) bad("读取源 AGENTS.md 失败。")
+      printf "%s",em
+    }
+    BEGIN {
+      op=ENVIRON["OP"]; bom=ENVIRON["BOM"]; src=ENVIRON["SRC"]
+      sm=ENVIRON["START_MARK"]; em=ENVIRON["END_MARK"]; eol="\n"
+    }
+    {
+      s=$0
+      if (NR==1 && index(s,bom)==1) { prefix=bom; s=substr(s,4) }
+      cr=sub(/\r$/,"",s)
+      sep[NR]=cr ? "\r\n" : "\n"
+      if (NR==1) eol=sep[NR]
+      line[NR]=s
+      if (op=="source") {
+        if (index(s,sm) || index(s,em)) bad("源 AGENTS.md 不能包含管理标记。")
+        # Unicode whitespace in UTF-8, including ideographic and non-breaking spaces.
+        gsub(/\302[\205\240]|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200/,"",s)
+        if (s ~ /[^[:space:]]/) nonempty=1
+        next
+      }
+      if (index(s,sm)) { if (s!=sm || first) invalid=1; first=NR }
+      if (index(s,em)) { if (s!=em || last) invalid=1; last=NR }
+    }
+    END {
+      if (failed) exit 1
+      if (op=="source") {
+        if (!nonempty) bad("源 AGENTS.md 为空，请重新下载完整仓库。")
+        exit
+      }
+      if (invalid || ((first || last) && !(first && last && first<last)))
+        bad("AGENTS.md 标记不完整、重复、乱序或没有独占整行，请手动检查。")
+      if (op=="inspect") { print first ? 1 : 0; exit }
+      if (NR && !(ENVIRON["FINAL_LF"]+0)) sep[NR]=""
+      printf "%s",prefix
+      if (!first && op=="install") { body(); printf "%s",eol }
+      for (i=1;i<=NR;i++) {
+        if (i==first) {
+          if (op=="install") { body(); printf "%s",sep[last] }
+          i=last
+        } else flush_line(i)
+      }
+    }' < "$file"
+}
+
+# Scan only the top level. Skip quoted text and comments when tracking arrays.
+# Refuse unsupported syntax before changing either file. Never pass user data as awk assignments.
+toml() {
+  local file="$1" op="$2" last=''
+  if [[ -f "$file" ]]; then
+    last="$(tail -c 1 "$file" | wc -l)"
+  else
+    file=/dev/null
+  fi
+  OP="$op" FINAL_LF="$last" BOM="$bom" ORIGINAL="${3-}" LC_ALL=C awk '
+    function bad(msg) { print "❌ config.toml " msg "，请手动修改。" > "/dev/stderr"; failed=1; exit 1 }
+    function trim(s) { sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); return s }
+    function scan(s,    j,c,q) {
+      eq=0
+      for (j=1;j<=length(s);j++) {
+        c=substr(s,j,1)
+        if (q!="") {
+          if (q==dq && c=="\\") j++
+          else if (c==q) q=""
+        } else if (c=="#") return substr(s,1,j-1)
+        else if (c==dq || c==sq) {
+          if (substr(s,j,3)==c c c) bad("顶层含多行字符串")
+          q=c
+        } else if (c=="=" && !eq) eq=j
+        else if (c=="[") depth++
+        else if (c=="]" && --depth<0) bad("方括号不匹配")
+      }
+      if (q!="") bad("引号不匹配")
+      return s
+    }
+    BEGIN {
+      op=ENVIRON["OP"]; bom=ENVIRON["BOM"]; orig=ENVIRON["ORIGINAL"]
+      sq=sprintf("%c",39); dq="\""; eol="\n"; key="model_verbosity"
+    }
+    {
+      s=$0
+      if (NR==1 && index(s,bom)==1) { prefix=bom; s=substr(s,4) }
+      cr=sub(/\r$/,"",s); sep[NR]=cr ? "\r\n" : "\n"
+      if (NR==1) eol=sep[NR]
+      line[NR]=s
+      if (s ~ /^[ \t]*($|#)/) next
+      if (!depth && s ~ /^[ \t]*\[/) section=1
+      if (section) {
+        if (op=="check" && s ~ /^[ \t]*model_verbosity[ \t]*=/) subverb=1
+        next
+      }
+      nested=depth; code=scan(s)
+      if (nested) next
+      if (!eq) bad("顶层键值格式无法识别")
+      k=trim(substr(code,1,eq-1))
+      if (index(k,"\\") || k=="") bad("顶层键名无法安全识别")
+      if (k ~ /^"[^"]*"$/ || (substr(k,1,1)==sq && substr(k,length(k))==sq && !index(substr(k,2,length(k)-2),sq)))
+        k=substr(k,2,length(k)-2)
+      if (++seen[k]>1) bad("存在重复顶层键 " k)
+      if (k!=key) next
+      at=NR; val=trim(substr(code,eq+1)); q=substr(val,1,1)
+      if ((q!=dq && q!=sq) || length(val)<2 || substr(val,length(val))!=q || index(substr(val,2,length(val)-2),q))
+        bad("顶层 model_verbosity 的写法无法安全处理")
+      pos=eq+index(substr(s,eq+1),val)
+      replacement=substr(s,1,pos-1) q "medium" q substr(s,pos+length(val))
+      medium=(val==dq "medium" dq || val==sq "medium" sq)
+    }
+    END {
+      if (failed) exit 1
+      if (depth) bad("顶层数组没有闭合")
+      if (op=="inspect") { if (at) printf "%s",line[at]; exit }
+      if (op=="check") {
+        if (!medium) bad("顶层 model_verbosity 不是 medium")
+        if (subverb) print "⚠️ 子分段也有 model_verbosity，使用对应 profile 时请核对。" > "/dev/stderr"
+        exit
+      }
+      if (NR && !(ENVIRON["FINAL_LF"]+0)) sep[NR]=""
+      printf "%s",prefix
+      target=(op=="install" ? (at ? replacement : "model_verbosity = \"medium\"") : orig)
+      if (!at && target!="") printf "%s%s",target,eol
+      for (i=1;i<=NR;i++) {
+        if (i!=at) printf "%s%s",line[i],sep[i]
+        else if (target!="") printf "%s%s",target,sep[i]
+      }
+    }' < "$file"
+}
+
+check_local() {
+  local marks
+  toml "$config" check
+  marks="$(text_filter "$agents" inspect)"
+  [[ "$marks" == 1 ]] || fail '未找到完整的 AGENTS.md 模块。'
+  echo '✅ 顶层配置和 AGENTS.md 标记检查通过。'
+  if [[ -s "$home/AGENTS.override.md" ]]; then
+    echo '⚠️ 同目录的 AGENTS.override.md 可能覆盖全局规则，请核对。'
+  fi
+}
+
+check_cli() {
+  local output status
+  if ! command -v codex >/dev/null 2>&1; then
+    echo '⚠️ 找不到 codex CLI，仅通过本地文件检查。'
+    return 0
+  fi
+  if output="$(CODEX_HOME="$home" codex debug prompt-input ping 2>&1)"; then
+    if ! printf '%s\n' "$output" | grep -F "$start" >/dev/null ||
+       ! printf '%s\n' "$output" | grep -F "$end" >/dev/null; then
+      fail 'CLI 输出中没有完整模块，请检查 AGENTS.override.md 和配置目录。'
+    fi
+    echo '✅ Codex CLI 的提示内容中已找到模块。'
+  else
+    status=$?
+    if printf '%s\n' "$output" | grep -Ei 'not (logged|signed) in|please (log|sign) in|login required|authentication required|未登录' >/dev/null; then
+      echo '⚠️ Codex CLI 尚未登录，仅通过本地文件检查。'
+      return 0
+    fi
+    fail "codex debug prompt-input 执行失败（退出码 ${status}）。请检查 CLI 版本、配置和目录权限。"
+  fi
+}
+
+# The manifest binds all three recovery inputs, including the distinction between
+# an absent file and an existing empty file. Both installers use the same format.
+digest() {
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum="$(sha256sum < "$1")" || return 1
+  else
+    sum="$(shasum -a 256 < "$1")" || return 1
+  fi
+  printf '%s' "${sum%% *}"
+}
+
+manifest() {
+  local dir="$1" name path hash result=v1
+  for name in AGENTS.md config.toml orig_top_verbosity.txt; do
+    path="$dir/$name"
+    [[ ! -L "$path" && ! -L "$path.absent" ]] || return 1
+    if [[ -f "$path" && ! -e "$path.absent" ]]; then
+      hash="$(digest "$path")" || return 1
+    elif [[ "$name" != orig_top_verbosity.txt && ! -e "$path" && -f "$path.absent" && ! -s "$path.absent" ]]; then
+      hash=absent
+    else
+      return 1
+    fi
+    result="$result $hash"
+  done
+  printf '%s' "$result"
+}
+
+validate_active() {
+  local expected flag="$active/installed.flag"
+  local problem='本轮安装记录 ACTIVE 缺失或损坏，无法确定原配置。请对照备份手动处理。'
+  [[ -d "$active" && ! -L "$active" && -f "$flag" && ! -L "$flag" ]] || fail "$problem"
+  expected="$(manifest "$active")" || fail "$problem"
+  printf '%s' "$expected" | cmp -s - "$flag" || fail "$problem"
+}
+
+snapshot() {
+  local path
+  for path in "$agents" "$config"; do
+    if [[ -f "$path" ]]; then
+      cp -p "$path" "$backup/${path##*/}"
+    else
+      : > "$backup/${path##*/}.absent"
+    fi
+  done
+  printf '%s' "$before" > "$backup/orig_top_verbosity.txt"
+}
+restore_one() {
+  local name="$1"
+  if [[ -f "$work/old.$name" ]]; then
+    if cmp -s "$work/old.$name" "$home/$name"; then return 0; fi
+    mv -f "$work/old.$name" "$home/$name"
+  else
+    rm -f "$home/$name"
+  fi
+}
+
+work='' next_a='' next_c='' backup='' stage='' locked=0 changed_a=0 changed_c=0 new_active=0
+cleanup() {
+  local status=$? failed=0
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if [[ $status -ne 0 ]]; then
+    if [[ -n "$backup" && -d "$backup/previous-state" && ! -e "$active" ]]; then
+      mv "$backup/previous-state" "$active" || failed=1
+    fi
+    if [[ $changed_c == 1 ]]; then restore_one config.toml || failed=1; fi
+    if [[ $changed_a == 1 ]]; then restore_one AGENTS.md || failed=1; fi
+    if [[ $new_active == 1 && $failed == 0 && ! -d "$stage" ]]; then
+      rm -rf "$active" || failed=1
+    fi
+    if [[ $failed == 1 ]]; then
+      echo "❌ 回滚未完成，请从 $backup 恢复。临时文件保留在 $work" >&2
+    elif [[ $changed_a == 1 || $changed_c == 1 ]]; then
+      echo "已回滚这次修改。备份在 $backup" >&2
+    fi
+  fi
+  if [[ -n "$next_a" ]]; then rm -f "$next_a"; fi
+  if [[ -n "$next_c" ]]; then rm -f "$next_c"; fi
+  if [[ -n "$work" && $failed == 0 ]]; then rm -rf "$work"; fi
+  if [[ -n "$stage" ]]; then rm -rf "$stage"; fi
+  if [[ $locked == 1 ]]; then
+    rm -f "$root/.lock/LATEST"
+    rmdir "$root/.lock"
+  fi
+  exit "$status"
+}
+
+preflight() {
+  safe_file "$agents"
+  safe_file "$config"
+  marks="$(text_filter "$agents" inspect)"
+  if [[ "$marks" == 1 ]]; then
+    validate_active
+  elif [[ -e "$active" || -L "$active" ]]; then
+    fail '有本轮安装记录，但 AGENTS.md 中没有对应模块，请先核对备份。'
+  elif [[ "$action" == remove ]]; then
+    echo '未安装或已经卸载，无需卸载。'
+    exit 0
+  fi
+  if [[ "$action" == install ]]; then
+    [[ -f "$source_file" && -r "$source_file" && ! -L "$source_file" ]] || fail "找不到可用的源文件：$source_file"
+    [[ ! "$source_file" -ef "$agents" ]] || fail '源文件和目标文件相同，无法安装。'
+    text_filter "$source_file" source
+  fi
+  before="$(toml "$config" inspect)"
+}
+
+if [[ "$action" == check ]]; then
+  safe_file "$agents"
+  safe_file "$config"
+  check_local
+  check_cli
+  exit 0
+fi
+
+for dir in "$home/backups" "$root" "$root/INITIAL"; do
+  [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || fail "备份目录不可用或是符号链接：$dir"
+done
+preflight
+mkdir -p "$root"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir "$root/.lock" 2>/dev/null || fail "无法取得安装锁，请检查其他安装任务或目录权限：$root/.lock"
+locked=1
+preflight
+safe_file "$root/LATEST"
+work="$(mktemp -d "$home/.human-mode.XXXXXXXX")"
+backup="$(mktemp -d "$root/$(date +%Y%m%d-%H%M%S)-XXXXXXXX")"
+snapshot
+echo "已备份到 $backup"
+printf '%s\n' "$backup" > "$root/.lock/LATEST"
+mv -f "$root/.lock/LATEST" "$root/LATEST"
+original=''
+if [[ "$action" == remove ]]; then
+  original="$(cat "$active/orig_top_verbosity.txt")"
+fi
+next_a="$(mktemp "$home/.AGENTS.md.XXXXXXXX")"
+next_c="$(mktemp "$home/.config.toml.XXXXXXXX")"
+text_filter "$agents" "$action" > "$next_a"
+toml "$config" "$action" "$original" > "$next_c"
+new_marks="$(text_filter "$next_a" inspect)"
+if [[ "$action" == install ]]; then
+  [[ "$new_marks" == 1 ]] || fail '候选模块校验失败。'
+  toml "$next_c" check
+else
+  [[ "$new_marks" == 0 ]] || fail '卸载后仍有残留标记。'
+  restored="$(toml "$next_c" inspect)"
+  [[ "$restored" == "$original" ]] || fail '无法准确还原原始配置行。'
+fi
+
+# Prepare rollback copies on the destination filesystem before either rename.
+for name in AGENTS.md config.toml; do
+  if [[ -f "$home/$name" ]]; then cp -p "$backup/$name" "$work/old.$name"; fi
+done
+if [[ "$marks" == 0 ]]; then
+  if [[ ! -d "$root/INITIAL" ]]; then
+    stage="$(mktemp -d "$root/.initial.XXXXXXXX")"
+    cp -p "$backup/"* "$stage/"
+    mv "$stage" "$root/INITIAL"
+    stage=''
+  fi
+  stage="$(mktemp -d "$root/.active.XXXXXXXX")"
+  cp -p "$backup/"* "$stage/"
+  manifest "$stage" > "$stage/installed.flag"
+  new_active=1
+  mv "$stage" "$active"
+  stage=''
+fi
+
+apply_one() {
+  local name="$1" target="$home/$1" candidate="$2"
+  safe_file "$target"
+  if [[ -f "$backup/$name.absent" ]]; then
+    [[ ! -e "$target" ]] || fail "$name 刚被其他程序创建，请重试。"
+  else
+    cmp -s "$backup/$name" "$target" || fail "$name 刚被其他程序修改，请重试。"
+  fi
+  if [[ "$name" == AGENTS.md ]]; then changed_a=1; else changed_c=1; fi
+  if [[ "$action" == remove && ! -s "$candidate" && -f "$active/$name.absent" ]]; then
+    rm -f "$target"
+  else
+    mv -f "$candidate" "$target"
+  fi
+}
+
+apply_one AGENTS.md "$next_a"
+apply_one config.toml "$next_c"
+if [[ "$action" == install ]]; then
+  check_local
+  check_cli
+  echo '🎉 部署完成！请重启 Codex 并新建对话。卸载用 ./install.sh --uninstall'
+else
+  marks="$(text_filter "$agents" inspect)"
+  restored="$(toml "$config" inspect)"
+  [[ "$marks" == 0 && "$restored" == "$original" ]] || fail '卸载后校验失败。'
+  mv "$active" "$backup/previous-state"
+  echo '🎉 卸载完成！请重启 Codex 并新建对话。'
+fi
